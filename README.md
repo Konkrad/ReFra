@@ -13,6 +13,13 @@
 [![Crowdin](./screenshots/items/support_banner.png)](https://crowdin.com/project/gallery-compose)
 [![Community](./screenshots/items/community_banner.png)](https://t.me/GalleryCompose)
 
+## About this fork
+
+It shares its search with a computer. Folders with a `photo-index.sqlite`, made by
+[Photo Archive](https://github.com/Konkrad/photo-archive), don't have to be scanned
+again on the phone, and what the phone scans is added to it. Sync the file along with
+the photos. This needs access to all files, and EmbeddingGemma 2 as the search model.
+
 ## Screenshots
 <p align="center">
   <img src="./fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" width="19%" alt="Timeline">

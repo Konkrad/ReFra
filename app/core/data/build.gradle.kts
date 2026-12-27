@@ -49,6 +49,9 @@ kotlin {
         named("androidHostTest") {
             dependencies {
                 implementation(libs.junit)
+                implementation(libs.kotlinx.coroutines.test)
+                // The one for Android has no library for the computer.
+                implementation(libs.sqlite.bundled.jvm)
             }
         }
         commonMain.dependencies {

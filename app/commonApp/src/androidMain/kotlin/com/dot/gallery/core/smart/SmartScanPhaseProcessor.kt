@@ -55,6 +55,7 @@ import com.dot.gallery.core.ml.SearchModel
 import com.dot.gallery.core.ml.classifyWithFeedback
 import com.dot.gallery.core.presentation.util.mediaStoreVersion
 import com.dot.gallery.domain.uri.path
+import com.dot.gallery.domain.util.isCloud
 import com.dot.gallery.handover.HandoverClient
 import com.dot.gallery.handover.HandoverConfig
 import com.dot.gallery.handover.HandoverException
@@ -465,6 +466,7 @@ class SearchIndexPhaseProcessor @Inject constructor(
     private val handoverClient: HandoverClient,
     private val indexRunner: HandoverIndexRunner,
     private val indexMirror: HandoverIndexMirror,
+    private val sharedIndex: SharedPhotoIndex,
     private val appContext: Context
 ) : MediaPhaseProcessor(repository, database) {
     override val phase = SmartScanPhase.SEARCH_INDEX
@@ -495,7 +497,7 @@ class SearchIndexPhaseProcessor @Inject constructor(
         val headers = imageEmbeddingDao.getHeaders().associateBy { it.id }
         val statesToPersist = mutableListOf<MediaFeatureStateEntity>()
         val adoptedIds = mutableListOf<Long>()
-        val candidates = mutableListOf<UriMedia>()
+        var candidates = mutableListOf<UriMedia>()
         val indexableProviders =
             Settings.SmartFeatures.indexOnDeviceProviders(appContext).first()
         val searchMedia = media().filter {
@@ -577,6 +579,12 @@ class SearchIndexPhaseProcessor @Inject constructor(
                 check(imageEmbeddingDao.updateResultRevisions(ids, revision) == ids.size)
             }
             if (statesToPersist.isNotEmpty()) scanDao.upsertFeatureStates(statesToPersist)
+        }
+        if (!remoteMode) {
+            // Also passes on what a scan did that was stopped before it got there.
+            exportToSharedIndex(searchMedia)
+            val imported = importFromSharedIndex(candidates)
+            candidates = candidates.filterNotTo(mutableListOf()) { it.id in imported }
         }
         var succeeded = 0
         var skipped = 0
@@ -676,12 +684,54 @@ class SearchIndexPhaseProcessor @Inject constructor(
                 yield()
             }
         }
+        if (succeeded > 0) exportToSharedIndex(searchMedia)
         val summary = SmartScanProgress(candidates.size, candidates.size, succeeded, skipped, failed)
         return when {
             failed == candidates.size && candidates.isNotEmpty() ->
                 SmartScanPhaseResult.Failed("search_index_failed", retryable = true, summary)
             failed > 0 -> SmartScanPhaseResult.Partial("search_index_partially_failed", summary)
             else -> SmartScanPhaseResult.Completed(summary)
+        }
+    }
+
+    /** Photos only, the shared index has nothing about videos yet. */
+    private fun sharedPhotos(media: List<UriMedia>): List<SharedPhotoIndex.Photo> =
+        if (searchModel != SearchModel.EMBEDDING_GEMMA_2) emptyList()
+        else media.filter { !it.isCloud && it.mimeType.startsWith("image/") }
+            .map { SharedPhotoIndex.Photo(it.id, it.path) }
+
+    /** Takes over what other devices found out, and returns the ids of those photos. */
+    private suspend fun importFromSharedIndex(media: List<UriMedia>): Set<Long> {
+        val byId = media.associateBy { it.id }
+        val revision = revision
+        return sharedIndex.import(sharedPhotos(media)) { id, vector ->
+            val item = byId.getValue(id)
+            database.withWriteTransaction {
+                repository.addImageEmbedding(ImageEmbedding(id, item.timestamp, vector, resultRevision = revision))
+                database.getSmartScanDao().upsertFeatureStates(
+                    listOf(
+                        MediaFeatureStateEntity(
+                            mediaId = id,
+                            feature = MediaFeature.SEARCH_EMBEDDING,
+                            status = MediaFeatureStatus.SUCCEEDED,
+                            sourceRevision = sourceRevision(item),
+                            resultRevision = revision,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun exportToSharedIndex(media: List<UriMedia>) {
+        val dao = database.getImageEmbeddingDao()
+        val revision = revision
+        val current = dao.getHeaders().filter {
+            it.resultRevision == revision && it.embeddingBytes == searchModel.embeddingDimension * Float.SIZE_BYTES
+        }.associate { it.id to it.date }
+        sharedIndex.export(sharedPhotos(media.filter { current[it.id] == it.timestamp })) { ids ->
+            dao.getRecords(ids).associate { it.id to it.embedding }
         }
     }
 

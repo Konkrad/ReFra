@@ -694,17 +694,15 @@ class SearchIndexPhaseProcessor @Inject constructor(
         }
     }
 
-    /** Photos only, the shared index has nothing about videos yet. */
     private fun sharedPhotos(media: List<UriMedia>): List<SharedPhotoIndex.Photo> =
         if (searchModel != SearchModel.EMBEDDING_GEMMA_2) emptyList()
-        else media.filter { !it.isCloud && it.mimeType.startsWith("image/") }
-            .map { SharedPhotoIndex.Photo(it.id, it.path) }
+        else photosToShare(media)
 
     /** Takes over what other devices found out, and returns the ids of those photos. */
     private suspend fun importFromSharedIndex(media: List<UriMedia>): Set<Long> {
         val byId = media.associateBy { it.id }
         val revision = revision
-        return sharedIndex.import(sharedPhotos(media)) { id, vector ->
+        return sharedIndex.import(sharedPhotos(media), Kind.Vector) { id, vector ->
             val item = byId.getValue(id)
             database.withWriteTransaction {
                 repository.addImageEmbedding(ImageEmbedding(id, item.timestamp, vector, resultRevision = revision))
@@ -730,7 +728,7 @@ class SearchIndexPhaseProcessor @Inject constructor(
         val current = dao.getHeaders().filter {
             it.resultRevision == revision && it.embeddingBytes == searchModel.embeddingDimension * Float.SIZE_BYTES
         }.associate { it.id to it.date }
-        sharedIndex.export(sharedPhotos(media.filter { current[it.id] == it.timestamp })) { ids ->
+        sharedIndex.export(sharedPhotos(media.filter { current[it.id] == it.timestamp }), Kind.Vector) { ids ->
             dao.getRecords(ids).associate { it.id to it.embedding }
         }
     }
@@ -1179,6 +1177,11 @@ internal fun isCurrentFaceDetection(
     state.sourceRevision == sourceRevision && state.resultRevision == resultRevision &&
     (headers.isEmpty() || headers.all { it.timestamp == timestamp && it.resultRevision == resultRevision })
 
+/** Photos only, the shared index has nothing about videos yet. */
+internal fun photosToShare(media: List<UriMedia>): List<SharedPhotoIndex.Photo> =
+    media.filter { !it.isCloud && it.mimeType.startsWith("image/") }
+        .map { SharedPhotoIndex.Photo(it.id, it.path) }
+
 internal fun faceBoxIoU(
     l1: Float, t1: Float, r1: Float, b1: Float,
     l2: Float, t2: Float, r2: Float, b2: Float
@@ -1205,6 +1208,7 @@ class FaceIndexPhaseProcessor @Inject constructor(
     private val modelManager: ModelManager,
     private val faceDao: DetectedFaceDao,
     private val thumbnailLoader: SmartThumbnailLoader,
+    private val sharedIndex: SharedPhotoIndex,
     private val appContext: Context
 ) : MediaPhaseProcessor(repository, database) {
     override val phase = SmartScanPhase.FACE_INDEX
@@ -1235,7 +1239,7 @@ class FaceIndexPhaseProcessor @Inject constructor(
         val statesToPersist = mutableListOf<MediaFeatureStateEntity>()
         val indexableProviders =
             Settings.SmartFeatures.indexOnDeviceProviders(appContext).first()
-        val candidates = media().filter { it.mimeType.startsWith("image/") }
+        var candidates = media().filter { it.mimeType.startsWith("image/") }
             .filter { cloudIndexingAllowed(it.uri.toString(), indexableProviders) }
             .filter { item ->
             val source = sourceRevision(item)
@@ -1300,6 +1304,10 @@ class FaceIndexPhaseProcessor @Inject constructor(
             }
         }
         if (statesToPersist.isNotEmpty()) scanDao.upsertFeatureStates(statesToPersist)
+        if (model == FaceModel.BALANCED) {
+            val imported = importFromSharedIndex(candidates, revision)
+            candidates = candidates.filter { it.id !in imported }
+        }
         if (candidates.isEmpty()) return SmartScanPhaseResult.Completed(SmartScanProgress.EMPTY)
         var succeeded = 0
         var skipped = 0
@@ -1350,29 +1358,7 @@ class FaceIndexPhaseProcessor @Inject constructor(
                         }
                         val completedAt = System.currentTimeMillis()
                         database.withWriteTransaction {
-                            // Re-detection regenerates face rows, so carry each previous
-                            // face's personId onto its best box match — without it the batch
-                            // clusterer loses every named person on any re-scan.
-                            val previous = faceDao.getByMedia(item.id)
-                            val reparented = if (previous.any { it.personId != null }) {
-                                detected.map { entity ->
-                                    val ownerId = previous
-                                        .asSequence()
-                                        .filter { it.personId != null }
-                                        .map { prev ->
-                                            prev to faceBoxIoU(
-                                                entity.left, entity.top, entity.right, entity.bottom,
-                                                prev.left, prev.top, prev.right, prev.bottom
-                                            )
-                                        }
-                                        .filter { it.second >= FACE_OWNER_MATCH_IOU }
-                                        .maxByOrNull { it.second }
-                                        ?.first?.personId
-                                    if (ownerId == null) entity else entity.copy(personId = ownerId)
-                                }
-                            } else detected
-                            faceDao.deleteByMedia(item.id)
-                            faceDao.insertAll(reparented)
+                            replaceFaces(item.id, detected)
                             check(
                                 scanDao.finishFeature(
                                     item.id,
@@ -1415,6 +1401,64 @@ class FaceIndexPhaseProcessor @Inject constructor(
                 SmartScanPhaseResult.Failed("face_index_failed", retryable = true, summary)
             failed > 0 -> SmartScanPhaseResult.Partial("face_index_partially_failed", summary)
             else -> SmartScanPhaseResult.Completed(summary)
+        }
+    }
+
+    private suspend fun replaceFaces(mediaId: Long, detected: List<DetectedFaceEntity>) {
+        // Re-detection regenerates face rows, so carry each previous
+        // face's personId onto its best box match — without it the batch
+        // clusterer loses every named person on any re-scan.
+        val previous = faceDao.getByMedia(mediaId)
+        val reparented = if (previous.any { it.personId != null }) {
+            detected.map { entity ->
+                val ownerId = previous
+                    .asSequence()
+                    .filter { it.personId != null }
+                    .map { prev ->
+                        prev to faceBoxIoU(
+                            entity.left, entity.top, entity.right, entity.bottom,
+                            prev.left, prev.top, prev.right, prev.bottom
+                        )
+                    }
+                    .filter { it.second >= FACE_OWNER_MATCH_IOU }
+                    .maxByOrNull { it.second }
+                    ?.first?.personId
+                if (ownerId == null) entity else entity.copy(personId = ownerId)
+            }
+        } else detected
+        faceDao.deleteByMedia(mediaId)
+        faceDao.insertAll(reparented)
+    }
+
+    /** Takes over the faces that other devices found, and returns the ids of those photos. */
+    private suspend fun importFromSharedIndex(media: List<UriMedia>, revision: String): Set<Long> {
+        val byId = media.associateBy { it.id }
+        return sharedIndex.import(photosToShare(media), Kind.Faces) { id, faces ->
+            val item = byId.getValue(id)
+            val none = DetectedFaceEntity(mediaId = id, timestamp = item.timestamp, resultRevision = revision)
+            val detected = faces.map {
+                none.copy(
+                    embedding = FloatVectorCodec.encode(it.vector),
+                    left = it.box.left,
+                    top = it.box.top,
+                    right = it.box.right,
+                    bottom = it.box.bottom,
+                    confidence = it.score
+                )
+            }
+            database.withWriteTransaction {
+                replaceFaces(id, detected.ifEmpty { listOf(none) })
+                database.getSmartScanDao().upsertFeatureState(
+                    MediaFeatureStateEntity(
+                        mediaId = id,
+                        feature = MediaFeature.FACE_DETECTION,
+                        status = MediaFeatureStatus.SUCCEEDED,
+                        sourceRevision = sourceRevision(item),
+                        resultRevision = revision,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
         }
     }
 }

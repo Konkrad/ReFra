@@ -59,6 +59,7 @@ class OcrIndexPhaseProcessor @Inject constructor(
     private val store: OcrPackStore,
     private val ocrRepository: OcrRepository,
     private val engine: PpOcrV5Engine,
+    private val sharedIndex: SharedPhotoIndex,
     private val appContext: Context,
 ) : MediaPhaseProcessor(repository, database) {
     private val settings by lazy { DataStoreSettingsStore(appContext.activeDataStore) }
@@ -85,7 +86,7 @@ class OcrIndexPhaseProcessor @Inject constructor(
         if (stale.isNotEmpty()) ocrRepository.delete(stale)
 
         val pending = mutableListOf<MediaFeatureStateEntity>()
-        val candidates = mutableListOf<UriMedia>()
+        var candidates = mutableListOf<UriMedia>()
         for (item in pool) {
             val source = OcrRepository.sourceRevision(item)
             val decision = prepareFeatureWork(
@@ -103,6 +104,13 @@ class OcrIndexPhaseProcessor @Inject constructor(
             if (decision.shouldProcess) candidates += item
         }
         if (pending.isNotEmpty()) scanDao.upsertFeatureStates(pending)
+        val isShared = packIds.all { store.recognizerFor(it).id == SHARED_RECOGNIZER }
+        if (isShared) {
+            // Also passes on what a scan did that was stopped before it got there.
+            exportToSharedIndex(pool, resultRevision)
+            val imported = importFromSharedIndex(candidates, packIds, resultRevision)
+            candidates = candidates.filterNotTo(mutableListOf()) { it.id in imported }
+        }
 
         var succeeded = 0
         var skipped = 0
@@ -170,12 +178,50 @@ class OcrIndexPhaseProcessor @Inject constructor(
             progress(context, candidates.size, index + 1, succeeded, skipped, failed)
             yield()
         }
+        if (isShared && succeeded > 0) exportToSharedIndex(pool, resultRevision)
         val summary = SmartScanProgress(candidates.size, candidates.size, succeeded, skipped, failed)
         return when {
             failed == candidates.size && candidates.isNotEmpty() ->
                 SmartScanPhaseResult.Failed("ocr_index_failed", retryable = true, summary)
             failed > 0 -> SmartScanPhaseResult.Partial("ocr_index_partially_failed", summary)
             else -> SmartScanPhaseResult.Completed(summary)
+        }
+    }
+
+    /** Takes over what other devices read, and returns the ids of those photos. */
+    private suspend fun importFromSharedIndex(
+        media: List<UriMedia>,
+        packIds: Collection<String>,
+        resultRevision: String,
+    ): Set<Long> {
+        val byId = media.associateBy { it.id }
+        val imported = mutableSetOf<Long>()
+        sharedIndex.import(photosToShare(media), Kind.Texts) { id, lines ->
+            val item = byId.getValue(id)
+            val (width, height) = photoSize(item.path) ?: return@import
+            ocrRepository.persist(item, resultRevision, packIds, toDocument(lines, width, height, packIds.first()))
+            database.getSmartScanDao().upsertFeatureState(
+                MediaFeatureStateEntity(
+                    mediaId = id,
+                    feature = MediaFeature.OCR,
+                    status = MediaFeatureStatus.SUCCEEDED,
+                    sourceRevision = OcrRepository.sourceRevision(item),
+                    resultRevision = resultRevision,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            imported += id
+        }
+        return imported
+    }
+
+    private suspend fun exportToSharedIndex(media: List<UriMedia>, resultRevision: String) {
+        val byId = media.associateBy { it.id }
+        val known = database.getOcrResultDao().idsWithRevision(resultRevision).toSet()
+        sharedIndex.export(photosToShare(media.filter { it.id in known }), Kind.Texts) { ids ->
+            ids.mapNotNull { id ->
+                ocrRepository.current(byId.getValue(id), resultRevision)?.let { id to it.toShared() }
+            }.toMap()
         }
     }
 

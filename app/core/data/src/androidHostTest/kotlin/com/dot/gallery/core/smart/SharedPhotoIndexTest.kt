@@ -44,7 +44,7 @@ class SharedPhotoIndexTest {
 
     private suspend fun import(vararg files: File): Map<Long, FloatArray> {
         val found = mutableMapOf<Long, FloatArray>()
-        val ids = shared.import(files.mapIndexed { id, file -> Photo(id.toLong(), file.path) }) { id, vector ->
+        val ids = shared.import(files.mapIndexed { id, file -> Photo(id.toLong(), file.path) }, Kind.Vector) { id, vector ->
             found[id] = vector
         }
         assertEquals(found.keys, ids)
@@ -53,7 +53,7 @@ class SharedPhotoIndexTest {
 
     private fun open() = PhotoIndex(root, cache, driver).open()!!
 
-    private fun vector(first: Float) = FloatArray(PhotoIndex.LENGTH).also {
+    private fun vector(first: Float) = FloatArray(LENGTH).also {
         it[0] = first
         it[1] = -sqrt(1 - first * first)
     }
@@ -100,8 +100,8 @@ class SharedPhotoIndexTest {
             file.writeBytes(data)
         }
         driver.open(index.path).use {
-            it.execSQL("CREATE TABLE faces (name TEXT)")
-            it.execSQL("INSERT INTO faces VALUES ('Ada')")
+            it.execSQL("CREATE TABLE later (name TEXT)")
+            it.execSQL("INSERT INTO later VALUES ('Ada')")
         }
         val photos = listOf(Photo(1, old.path), Photo(2, new.path), Photo(3, resource("sea.png").path))
         val asked = mutableListOf<Long>()
@@ -109,26 +109,100 @@ class SharedPhotoIndexTest {
             asked += ids
             ids.associateWith { vector(0.3f) }
         }
-        shared.export(photos, vectors)
+        shared.export(photos, Kind.Vector, vectors)
         assertEquals(listOf(2L), asked)
         assertArrayEquals(vector(0.3f), import(new).getValue(0), 0.001f)
         open().use {
-            assertEquals(4, it.pictures.size)
+            assertEquals(4, it.pictures(Kind.Vector)!!.size)
             // Those are up to Photo Archive.
             assertEquals(3, it.files.size)
         }
         driver.open(index.path).use { database ->
-            database.prepare("SELECT name FROM faces").use {
+            database.prepare("SELECT name FROM later").use {
                 it.step()
                 assertEquals("Ada", it.getText(0))
             }
         }
         // It's all there now, so it isn't written again.
         val before = index.lastModified()
-        shared.export(photos, vectors)
+        shared.export(photos, Kind.Vector, vectors)
         assertEquals(listOf(2L), asked)
         assertEquals(before, index.lastModified())
         assertEquals(setOf("2025", "new.jpg", PhotoIndex.NAME), root.list()!!.toSet())
+    }
+
+    private val square = SharedBox(0.25f, 0.25f, 0.5f, 0.5f)
+
+    private suspend fun <T : Any> import(kind: Kind<T>, vararg files: File): Map<Long, T> = buildMap {
+        shared.import(files.mapIndexed { id, file -> Photo(id.toLong(), file.path) }, kind) { id, e -> put(id, e) }
+    }
+
+    private fun assertBox(left: Float, top: Float, right: Float, bottom: Float, box: SharedBox) =
+        assertArrayEquals(
+            floatArrayOf(left, top, right, bottom), floatArrayOf(box.left, box.top, box.right, box.bottom), 0.001f
+        )
+
+    @Test
+    fun findsFacesNamesAndTexts() = runTest {
+        // Ada is in the first one, also in its tags. The second has a sign.
+        val first = photo("a.jpg", "moved.jpg")
+        val second = photo("progressive.jpg", "progressive.jpg")
+        val faces = import(Kind.Faces, first, second)
+        assertEquals(listOf(2, 0), faces.values.map { it.size })
+        assertBox(0.1f, 0.2f, 0.4f, 0.6f, faces.getValue(0)[0].box)
+        assertEquals(1f, faces.getValue(0)[0].vector.fold(0f) { sum, e -> sum + e * e }, 0.002f)
+        val names = shared.names(listOf(Photo(0, first.path), Photo(1, second.path)))
+        assertEquals(setOf(0L), names.keys)
+        assertEquals(listOf("Ada"), names.getValue(0).filter { it.isSure }.map { it.name })
+        assertBox(0.1f, 0.2f, 0.4f, 0.6f, names.getValue(0)[0].box)
+        val texts = import(Kind.Texts, first, second)
+        assertEquals(listOf(emptyList(), listOf("Bitte nicht", "füttern!")), texts.values.map { e -> e.map { it.text } })
+        assertBox(0.25f, 0.25f, 0.75f, 0.375f, texts.getValue(1)[1].box)
+    }
+
+    @Test
+    fun addsFacesNamesAndTexts() = runTest {
+        val known = photo("a.jpg", "2025/11/äpfel.jpg")
+        val new = photo("sea.png", "sea.png").also { it.appendBytes(byteArrayOf(1)) }
+        val none = photo("progressive.jpg", "none.jpg").also { it.appendBytes(byteArrayOf(1)) }
+        driver.open(index.path).use { it.execSQL("DELETE FROM faces WHERE picture IN (SELECT picture FROM files WHERE path = 'progressive.jpg')") }
+        // Of these only the JPEG can be recognized without a row.
+        val photos = listOf(Photo(0, known.path), Photo(1, new.path), Photo(2, none.path))
+        shared.export(photos, Kind.Faces) { ids -> ids.associateWith { emptyList() } }
+        assertEquals(setOf(0L, 2L), import(Kind.Faces, known, new, none).keys)
+        assertEquals(0, import(Kind.Faces, none).getValue(0).size)
+
+        val faces = import(Kind.Faces, known).getValue(0)
+        val given = mapOf(0L to faces.map { SharedName(it.box, "Bob", isSure = false) } + SharedName(SharedBox(0f, 0.9f, 0.1f, 1f), "Eve", false))
+        shared.exportNames(photos, given)
+        // Ada is in the photo itself, and nobody is where Eve should be.
+        val names = shared.names(photos).getValue(0).map { it.name to it.isSure }
+        assertEquals(listOf("Ada" to true, "Bob" to false), names)
+        val before = index.lastModified()
+        shared.exportNames(photos, given)
+        assertEquals(before, index.lastModified())
+        val rows = driver.open(index.path).use { database ->
+            database.prepare("SELECT count(*), count(vector), (SELECT count(*) FROM people) FROM faces").use {
+                it.step()
+                List(3) { i -> it.getLong(i) }
+            }
+        }
+        // One of them says that there is no face in sea.png.
+        assertEquals(listOf(4L, 2L, 1L), rows)
+    }
+
+    @Test
+    fun worksWithoutNewTables() = runTest {
+        val photo = photo("a.jpg", "a.jpg")
+        driver.open(index.path).use { database ->
+            listOf("people", "faces", "texts").forEach { database.execSQL("DROP TABLE $it") }
+        }
+        val photos = listOf(Photo(0, photo.path))
+        assertEquals(emptyMap<Long, Any>(), import(Kind.Faces, photo))
+        assertEquals(emptyMap<Long, Any>(), shared.names(photos))
+        shared.export(photos, Kind.Texts) { ids -> ids.associateWith { listOf(SharedLine("a", square, 1f)) } }
+        shared.exportNames(photos, mapOf(0L to listOf(SharedName(square, "Bob", false))))
+        assertEquals(setOf(0L), import(photo).keys)
     }
 
     @Test
@@ -138,7 +212,7 @@ class SharedPhotoIndexTest {
             driver.open(index.path).use { it.execSQL(change) }
             val before = index.readBytes()
             assertEquals(emptySet<Long>(), import(photo).keys)
-            shared.export(listOf(Photo(1, photo.path))) { ids -> ids.associateWith { vector(0.3f) } }
+            shared.export(listOf(Photo(1, photo.path)), Kind.Vector) { ids -> ids.associateWith { vector(0.3f) } }
             assertArrayEquals(before, index.readBytes())
         }
         index.writeText("damaged")
@@ -146,18 +220,22 @@ class SharedPhotoIndexTest {
         assertEquals("damaged", index.readText())
         // No index is made where there is none.
         index.delete()
-        shared.export(listOf(Photo(1, photo.path))) { ids -> ids.associateWith { vector(0.3f) } }
+        shared.export(listOf(Photo(1, photo.path)), Kind.Vector) { ids -> ids.associateWith { vector(0.3f) } }
         assertEquals(setOf("new.jpg"), root.list()!!.toSet())
     }
 
     @Test
     fun storesHalfFloats() {
-        val vector = FloatArray(PhotoIndex.LENGTH) { (if (it % 2 == 0) 1 else -1) / (it + 1f) }
+        val vector = FloatArray(LENGTH) { (if (it % 2 == 0) 1 else -1) / (it + 1f) }
         val length = sqrt(vector.fold(0f) { sum, e -> sum + e * e })
-        val stored = decodeVector(encodeVector(vector))
+        val stored = decodeVector(encodeVector(vector), LENGTH)
         assertNotNull(stored)
         vector.forEachIndexed { i, e -> assertEquals(e / length, stored!![i], 0.0005f) }
-        assertEquals(0x3c, encodeVector(FloatArray(PhotoIndex.LENGTH).also { it[0] = 2f })[1].toInt())
-        assertNull(decodeVector(ByteArray(10)))
+        assertEquals(0x3c, encodeVector(FloatArray(LENGTH).also { it[0] = 2f })[1].toInt())
+        assertNull(decodeVector(ByteArray(10), LENGTH))
+    }
+
+    private companion object {
+        const val LENGTH = 768
     }
 }

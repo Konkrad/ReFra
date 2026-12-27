@@ -19,7 +19,7 @@ import java.io.File
 import javax.inject.Inject
 
 /**
- * Exchanges search vectors with other devices, through the [PhotoIndex] of each folder.
+ * Exchanges what was found in photos with other devices, through the [PhotoIndex] of each folder.
  * Only folders that have one already take part. So photos that a computer has looked
  * at don't have to be looked at again here, and the other way round.
  */
@@ -32,44 +32,86 @@ class SharedPhotoIndex internal constructor(
 
     class Photo(val id: Long, val path: String)
 
-    /** Passes on the vectors that are known for [photos]. Returns the ids of those. */
-    suspend fun import(photos: List<Photo>, onVector: suspend (Long, FloatArray) -> Unit): Set<Long> {
+    /** Passes on what is known for [photos]. Returns the ids of those. */
+    suspend fun <T : Any> import(photos: List<Photo>, kind: Kind<T>, onFound: suspend (Long, T) -> Unit): Set<Long> {
         val found = mutableSetOf<Long>()
         forEachFolder(photos) { index, files ->
             index.open()?.use { reader ->
-                if (reader.pictures.isEmpty()) return@use
+                val pictures = reader.pictures(kind)
+                if (pictures.isNullOrEmpty()) return@use
                 files.forEach { (id, file) ->
                     currentCoroutineContext().ensureActive()
                     val picture = pictureOf(file, index.folder, reader) ?: return@forEach
-                    if (picture !in reader.pictures) return@forEach
-                    onVector(id, reader.vector(picture) ?: return@forEach)
+                    if (picture !in pictures) return@forEach
+                    onFound(id, reader.get(kind, picture) ?: return@forEach)
                     found += id
                 }
             }
         }
-        if (found.isNotEmpty()) printInfo("ml.search", "got ${found.size} vector(s) from shared indexes")
+        if (found.isNotEmpty()) printInfo("ml.search", "got $kind of ${found.size} photo(s) from shared indexes")
         return found
     }
 
-    /** Adds what the indexes don't have yet, [vectors] returns it for some ids. */
-    suspend fun export(photos: List<Photo>, vectors: suspend (List<Long>) -> Map<Long, FloatArray>) {
+    /** Who is in [photos], as far as that is known. */
+    suspend fun names(photos: List<Photo>): Map<Long, List<SharedName>> {
+        val found = mutableMapOf<Long, List<SharedName>>()
         forEachFolder(photos) { index, files ->
-            val missing = mutableMapOf<String, Long>()
+            index.open()?.use { reader ->
+                if (reader.names.isEmpty()) return@use
+                files.forEach { (id, file) ->
+                    currentCoroutineContext().ensureActive()
+                    val picture = pictureOf(file, index.folder, reader) ?: return@forEach
+                    reader.names[picture]?.let { found[id] = it }
+                }
+            }
+        }
+        return found
+    }
+
+    /** Passes on [names] that were given here, but leaves those alone that are in the photo itself. */
+    suspend fun exportNames(photos: List<Photo>, names: Map<Long, List<SharedName>>) {
+        forEachFolder(photos.filter { it.id in names }) { index, files ->
+            val changes = mutableMapOf<Pair<String, Int>, String>()
             index.open()?.use { reader ->
                 files.forEach { (id, file) ->
                     currentCoroutineContext().ensureActive()
                     val picture = pictureOf(file, index.folder, reader) ?: return@forEach
-                    if (picture !in reader.pictures) missing[picture] = id
+                    val faces = reader.get(Kind.Faces, picture)?.map { it.box } ?: return@forEach
+                    val known = reader.names[picture].orEmpty()
+                    names.getValue(id).forEach { given ->
+                        val number = given.box.closest(faces) ?: return@forEach
+                        val isKnown = known.any {
+                            if (it.isSure) it.box.overlap(faces[number]) >= SAME_NAMED_FACE
+                            else it.name == given.name && it.box.overlap(faces[number]) > ALMOST_ALL
+                        }
+                        if (!isKnown) changes[picture to number] = given.name
+                    }
+                }
+            }
+            index.name(changes)
+        }
+    }
+
+    /** Adds what the indexes don't have yet, [values] returns it for some ids. */
+    suspend fun <T : Any> export(photos: List<Photo>, kind: Kind<T>, values: suspend (List<Long>) -> Map<Long, T>) {
+        forEachFolder(photos) { index, files ->
+            val missing = mutableMapOf<String, Long>()
+            index.open()?.use { reader ->
+                val pictures = reader.pictures(kind) ?: return@use
+                files.forEach { (id, file) ->
+                    currentCoroutineContext().ensureActive()
+                    val picture = pictureOf(file, index.folder, reader) ?: return@forEach
+                    if (picture !in pictures) missing[picture] = id
                 }
             }
             var added = 0
             if (missing.isNotEmpty()) {
-                val byId = missing.values.chunked(BATCH_SIZE).fold(mutableMapOf<Long, FloatArray>()) { all, ids ->
-                    all.apply { putAll(vectors(ids)) }
+                val byId = missing.values.chunked(BATCH_SIZE).fold(mutableMapOf<Long, T>()) { all, ids ->
+                    all.apply { putAll(values(ids)) }
                 }
-                added = index.add(missing.mapNotNull { (picture, id) -> byId[id]?.let { picture to it } }.toMap())
+                added = index.add(kind, missing.mapNotNull { (picture, id) -> byId[id]?.let { picture to it } }.toMap())
             }
-            if (added > 0) printInfo("ml.search", "added $added vector(s) to ${index.folder}")
+            if (added > 0) printInfo("ml.search", "added $kind of $added photo(s) to ${index.folder}")
         }
     }
 
@@ -109,10 +151,19 @@ class SharedPhotoIndex internal constructor(
         return pictures.get("$size $modified ${file.path}") { runCatching { jpegPicture(file.readBytes()) }.getOrNull() }
     }
 
-    private companion object {
-        const val BATCH_SIZE = 500
-        const val MAX_SIZE = 100L * 1024 * 1024
-        val JPEG = setOf("jpg", "jpeg")
+    companion object {
+        /** How much a box around a name and one around a face have to overlap. Apps draw them differently. */
+        const val SAME_NAMED_FACE = 0.3f
+
+        /** Which of [boxes] is the same face as this one, both found by a model. */
+        private fun SharedBox.closest(boxes: List<SharedBox>): Int? =
+            boxes.indices.maxByOrNull { overlap(boxes[it]) }?.takeIf { overlap(boxes[it]) >= SAME_FACE }
+
+        private const val SAME_FACE = 0.5f
+        private const val ALMOST_ALL = 0.99f
+        private const val BATCH_SIZE = 500
+        private const val MAX_SIZE = 100L * 1024 * 1024
+        private val JPEG = setOf("jpg", "jpeg")
     }
 }
 

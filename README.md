@@ -15,10 +15,16 @@
 
 ## About this fork
 
-It shares its search with a computer. Folders with a `photo-index.sqlite`, made by
-[Photo Archive](https://github.com/Konkrad/photo-archive), don't have to be scanned
-again on the phone, and what the phone scans is added to it. Sync the file along with
-the photos. This needs access to all files, and EmbeddingGemma 2 as the search model.
+It shares what it finds in photos with a computer. Folders with a `photo-index.sqlite`,
+made by [Photo Archive](https://github.com/Konkrad/photo-archive), don't have to be
+scanned again on the phone, and what the phone scans is added to it. Sync the file
+along with the photos. This needs access to all files, and these models:
+
+- Search: EmbeddingGemma 2
+- People: the "Balanced" face model. Names from the computer show up here, and names
+  given here are suggested there. What you decide on the phone isn't changed.
+- Text in photos: only language packs that use PP-OCRv6 small, which are Latin, English,
+  Chinese and Japanese
 
 ## Screenshots
 <p align="center">

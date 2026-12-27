@@ -14,6 +14,7 @@ import com.dot.gallery.data.dao.DetectedFaceDao
 import com.dot.gallery.data.dao.PersonDao
 import com.dot.gallery.data.entity.DetectedFaceEntity
 import com.dot.gallery.data.entity.FaceClusterEntity
+import com.dot.gallery.data.entity.FaceLinkEntity
 import com.dot.gallery.data.entity.FaceLinkKind
 import com.dot.gallery.data.entity.PersonEntity
 import com.dot.gallery.data.InternalDatabase
@@ -25,6 +26,7 @@ import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import com.dot.gallery.domain.model.UriMedia
+import com.dot.gallery.core.ml.FaceModel
 import com.dot.gallery.core.ml.ModelManager
 import com.dot.gallery.domain.uri.path
 import com.dot.gallery.ui.core.icons.Face
@@ -51,6 +53,7 @@ class FaceClusterPhaseProcessor @Inject constructor(
     private val faceDao: DetectedFaceDao,
     private val personDao: PersonDao,
     private val thumbnailLoader: SmartThumbnailLoader,
+    private val sharedIndex: SharedPhotoIndex,
     private val appContext: Context
 ) : MediaPhaseProcessor(repository, database) {
     override val phase = SmartScanPhase.FACE_CLUSTER
@@ -75,6 +78,8 @@ class FaceClusterPhaseProcessor @Inject constructor(
         faceDao.deleteOrphanLinks()
         faceDao.deleteOrphanSuppressions()
 
+        val photos = media().filter { it.mimeType.startsWith("image/") }
+        importNames(photos)
         val allFaces = faceDao.getAll()
         val embedded = allFaces.mapNotNull { face ->
             val embedding = face.embedding
@@ -138,8 +143,81 @@ class FaceClusterPhaseProcessor @Inject constructor(
         }
 
         apply(result, allFaces, persons)
+        export(photos)
         val summary = progress(context, total, total, total, 0, 0)
         return SmartScanPhaseResult.Completed(summary)
+    }
+
+    /** Takes over who is in the photos from other devices, and creates those people. */
+    private suspend fun importNames(photos: List<UriMedia>) {
+        val names = sharedIndex.names(photosToShare(photos))
+        if (names.isEmpty()) return
+        val persons = personDao.getByProviderOnce(ProviderType.LOCAL_PEOPLE)
+        val found = newNames(
+            names = names,
+            faces = faceDao.getAll(),
+            persons = persons,
+            links = faceDao.getLinks(),
+            exclusions = faceDao.getExclusions(),
+            suppressions = faceDao.getSuppressions()
+        )
+        if (found.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val ids = persons.filter { it.name.isNotBlank() }.associateTo(mutableMapOf()) { nameKey(it.name) to it.id }
+        val new = mutableListOf<PersonEntity>()
+        found.forEach {
+            ids.getOrPut(nameKey(it.name)) {
+                "local_${UUID.randomUUID()}".also { id ->
+                    new += PersonEntity(id, it.name, ProviderType.LOCAL_PEOPLE, lastUpdated = now)
+                }
+            }
+        }
+        database.withWriteTransaction {
+            personDao.insertAll(new)
+            found.groupBy { ids.getValue(nameKey(it.name)) }.forEach { (person, faces) ->
+                faces.map { it.face.id }.chunked(BATCH_SIZE).forEach { faceDao.assignFaces(it, person) }
+                faceDao.upsertLinks(faces.filter { it.isSure }.map { (face) ->
+                    FaceLinkEntity(
+                        mediaId = face.mediaId,
+                        left = face.left,
+                        top = face.top,
+                        right = face.right,
+                        bottom = face.bottom,
+                        personId = person,
+                        kind = FaceLinkKind.INCLUDE,
+                        createdAt = now
+                    )
+                })
+            }
+        }
+    }
+
+    private suspend fun export(photos: List<UriMedia>) {
+        val model = modelManager.activeFaceModel
+        if (model != FaceModel.BALANCED) return
+        val revision = faceIndexRevision(
+            model,
+            modelManager.processorRevision(model.detectorGroup),
+            modelManager.processorRevision(model.embedderGroup),
+        )
+        val timestamps = photos.associate { it.id to it.timestamp }
+        val faces = faceDao.getAll().groupBy { it.mediaId }.filter { (id, faces) ->
+            faces.all { it.resultRevision == revision && it.timestamp == timestamps[id] }
+        }
+        val shared = photosToShare(photos.filter { it.id in faces })
+        sharedIndex.export(shared, Kind.Faces) { ids ->
+            ids.associateWith { id ->
+                faces.getValue(id).mapNotNull { face ->
+                    face.embedding?.let { SharedFace(face.box, face.confidence, FloatVectorCodec.decode(it)) }
+                }
+            }
+        }
+        val names = personDao.getByProviderOnce(ProviderType.LOCAL_PEOPLE)
+            .filter { it.name.isNotBlank() && !it.hidden }
+            .associate { it.id to it.name }
+        sharedIndex.exportNames(shared, faces.mapValues { (_, faces) ->
+            faces.mapNotNull { face -> names[face.personId]?.let { SharedName(face.box, it, isSure = false) } }
+        }.filterValues { it.isNotEmpty() })
     }
 
     private suspend fun apply(
